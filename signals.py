@@ -129,6 +129,53 @@ def llm_classifier(text: str) -> dict:
     }
 
 
+# ── Confidence Scorer ─────────────────────────────────────────────────────────
+
+def confidence_scorer(keyword_dist: dict, llm_dist: dict, word_count: int) -> dict:
+    """
+    Combines Signal 1 and Signal 2 per planning.md spec:
+      combined[class] = 0.35*keyword + 0.65*llm  (normal)
+      combined[class] = 0.10*keyword + 0.90*llm  (short text, word_count < 50)
+
+    Returns:
+      predicted_label  — argmax of combined distribution
+      confidence       — combined[predicted_label]
+      label_variant    — "high_confidence" | "moderate_confidence" | "low_confidence"
+      runner_up        — {"label": str, "confidence": float}
+      combined_dist    — full four-class distribution
+      short_text       — bool flag, True when keyword weight was reduced
+    """
+    short_text = word_count < 50
+    kw_w, llm_w = (0.10, 0.90) if short_text else (0.35, 0.65)
+
+    combined = {
+        label: round(kw_w * keyword_dist[label] + llm_w * llm_dist[label], 4)
+        for label in VALID_LABELS
+    }
+
+    sorted_labels = sorted(combined, key=combined.__getitem__, reverse=True)
+    predicted_label = sorted_labels[0]
+    confidence      = combined[predicted_label]
+    runner_up       = {"label": sorted_labels[1], "confidence": combined[sorted_labels[1]]}
+
+    # Thresholds from planning.md
+    if confidence >= 0.70:
+        label_variant = "high_confidence"
+    elif confidence >= 0.45:
+        label_variant = "moderate_confidence"
+    else:
+        label_variant = "low_confidence"
+
+    return {
+        "predicted_label": predicted_label,
+        "confidence":      confidence,
+        "label_variant":   label_variant,
+        "runner_up":       runner_up,
+        "combined_dist":   combined,
+        "short_text":      short_text,
+    }
+
+
 # ── Manual test ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
@@ -137,18 +184,22 @@ if __name__ == "__main__":
         ("DINNER",    "grilled salmon with risotto, braised lamb, and a glass of wine"),
         ("SNACK",     "a handful of pretzels and some trail mix"),
         ("AMBIGUOUS", "a bowl of rice"),
+        ("BRUNCH",    "eggs benedict with hollandaise sauce and a mimosa"),
     ]
 
-    print(f"{'CASE':<12} {'kw-top':>10} {'kw-conf':>8}  {'llm-top':>10} {'llm-conf':>9}  REASONING")
-    print("-" * 90)
-    for label, text in tests:
+    print(f"\n{'CASE':<12} {'kw':>10} {'llm':>10} {'combined':>10} {'conf':>6}  {'variant':<20}  REASONING")
+    print("-" * 110)
+    for case, text in tests:
         kw  = keyword_analyzer(text)
         llm = llm_classifier(text)
+        sc  = confidence_scorer(kw, llm, len(text.split()))
 
         kw_top  = max(kw,  key=kw.get)
         llm_top = max({k: llm[k] for k in VALID_LABELS}, key=lambda k: llm[k])
 
         print(
-            f"{label:<12} {kw_top:>10} {kw[kw_top]:>8.4f}  "
-            f"{llm_top:>10} {llm[llm_top]:>9.4f}  {llm['reasoning']}"
+            f"{case:<12} {kw_top:>10} {llm_top:>10} {sc['predicted_label']:>10}"
+            f" {sc['confidence']:>6.4f}  {sc['label_variant']:<20}  {llm['reasoning']}"
         )
+        if sc["short_text"]:
+            print(f"             ^ short text flag: keyword weight reduced to 0.10")

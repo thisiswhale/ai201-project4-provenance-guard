@@ -6,7 +6,7 @@ from flask import Flask, request, jsonify
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 
-from signals import keyword_analyzer, llm_classifier
+from signals import keyword_analyzer, llm_classifier, confidence_scorer
 
 app = Flask(__name__)
 
@@ -59,32 +59,43 @@ def submit():
         return jsonify({"error": "text exceeds 500 words — submit a single meal description."}), 400
 
     content_id = str(uuid.uuid4())
-    keyword_dist = keyword_analyzer(text)
-    attribution = max(keyword_dist, key=keyword_dist.get)
+    word_count  = len(text.split())
 
-    keyword_score = keyword_dist[attribution]
+    keyword_dist = keyword_analyzer(text)
+    llm_dist     = llm_classifier(text)
+    score        = confidence_scorer(keyword_dist, llm_dist, word_count)
+
+    attribution   = score["predicted_label"]
+    confidence    = score["confidence"]
+    label_variant = score["label_variant"]
 
     log_event({
-        "content_id": content_id,
-        "creator_id": creator_id,
-        "text": text,
-        "attribution": attribution,
-        "confidence": None,          # populated in M4
-        "keyword_score": keyword_score,
+        "content_id":   content_id,
+        "creator_id":   creator_id,
+        "text":         text,
+        "attribution":  attribution,
+        "confidence":   confidence,
+        "keyword_score": keyword_dist[attribution],
         "keyword_dist": keyword_dist,
-        "llm_score": None,           # populated in M4
-        "status": "classified",
-        "appeals": [],
+        "llm_score":    llm_dist[attribution],
+        "llm_dist":     {k: llm_dist[k] for k in ("breakfast", "lunch", "dinner", "snack")},
+        "llm_reasoning": llm_dist["reasoning"],
+        "label_variant": label_variant,
+        "runner_up":    score["runner_up"],
+        "short_text":   score["short_text"],
+        "status":       "classified",
+        "appeals":      [],
     })
 
     return jsonify({
-        "content_id": content_id,
+        "content_id":  content_id,
         "attribution": attribution,
-        "confidence": None,          # wired in M4
-        "label": "Classification in progress — full pipeline wired in M4.",
+        "confidence":  confidence,
+        "label_variant": label_variant,
+        "runner_up":   score["runner_up"],
         "signals": {
-            "keyword": keyword_dist,
-            "llm_classifier": None,
+            "keyword":        keyword_dist,
+            "llm_classifier": {k: llm_dist[k] for k in ("breakfast", "lunch", "dinner", "snack")},
         },
     })
 

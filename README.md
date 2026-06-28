@@ -1,6 +1,6 @@
 # Provenance Guard
 
-A meal-type classification API. Submit a text description of food and the system returns a structured label — Breakfast, Lunch, Dinner, or Snack — with a confidence score, a plain-English transparency label, and a full audit log. Creators can contest any classification through an appeals workflow.
+A meal-type classification API. Submit a text description of food and the system returns a structured label — Breakfast, Lunch, Dinner, or Snack — with a confidence score, a plain-English transparency label, and a full audit log. Creators can contest any classification through an appeals workflow, request a "Verified Human Authorship" certificate, and view aggregate detection analytics.
 
 ---
 
@@ -15,14 +15,18 @@ POST /submit
 [Rate Limiter] — 10/min, 100/day per IP
     │ allowed (or 429)
     ▼
-[Signal 1: Keyword Analyzer] ─────────────────────────────────┐
-    │ keyword_dist: {breakfast, lunch, dinner, snack} → 1.0    │
-    ▼                                                           │
-[Signal 2: LLM Semantic Classifier via Groq]                  │
-    │ llm_dist: {breakfast, lunch, dinner, snack} → 1.0        │
-    ▼                                                           │
-[Confidence Scorer] ◄─────────────────────────────────────────┘
-    │ combined = 0.35×keyword + 0.65×llm (per class)
+[Signal 1: Keyword Analyzer] ─────────────────────────────────────────────┐
+    │ keyword_dist: {breakfast, lunch, dinner, snack} → 1.0                │
+    ▼                                                                       │
+[Signal 2: LLM Semantic Classifier via Groq]                              │
+    │ llm_dist: {breakfast, lunch, dinner, snack} → 1.0                    │
+    ▼                                                                       │
+[Signal 3: Temporal Language Detector]                                    │
+    │ temporal_dist: {breakfast, lunch, dinner, snack} → 1.0               │
+    │ temporal_active: bool (fires when ≥2 time-of-day cues match)         │
+    ▼                                                                       │
+[Ensemble Scorer] ◄───────────────────────────────────────────────────────┘
+    │ weights shift based on text length and temporal activation
     │ predicted_label = argmax(combined)
     │ confidence = combined[predicted_label]
     ▼
@@ -36,6 +40,8 @@ JSON Response
 ```
 
 Appeal path: `POST /appeal` → find record by content_id → update status to `under_review` → append appeal object → rewrite log → return confirmation. No signals rerun.
+
+Certificate path: `POST /verify/<content_id>` → creator submits evidence → status=pending. `POST /verify/<content_id>/decision` → reviewer grants or denies → badge populated on grant. `GET /certificate/<content_id>` → retrieve current certificate state.
 
 ---
 
@@ -57,9 +63,53 @@ Appeal path: `POST /appeal` → find record by content_id → update status to `
 
 **What it misses:** The LLM tends toward overconfidence — it regularly returns distributions like `{breakfast: 0.9, snack: 0.05, ...}` even for ambiguous inputs, which can push combined confidence into high_confidence territory for genuinely borderline cases. It also carries Western cultural assumptions about when foods are eaten (rice as a dinner food, for example, rather than a common breakfast in many Asian cuisines).
 
-### Why two signals instead of one
+### Signal 3: Temporal Language Detector
 
-Neither signal is reliable alone. Signal 1 is precise about vocabulary but blind to context. Signal 2 understands context but can be overconfident. Together, when they disagree, the combined score drops — which is the correct behavior for genuinely ambiguous inputs. Greek yogurt with granola produces Signal 1 = breakfast (granola keyword hit), Signal 2 = snack (small, between-meal item), combined = 0.56 moderate_confidence. Neither alone would surface the ambiguity.
+**What it measures:** Time-of-day language in the text — phrases like "first thing in the morning," "lunch break," "tonight," or "late-night." Four lists of temporal cues (one per meal class) are matched against the lowercased text. Hits per class are softmax-normalized into a probability distribution. The signal is considered *active* when the maximum value in the distribution meets or exceeds 0.27, which corresponds to approximately two cue hits in a single class.
+
+**Why I chose it:** Explicit time language is strong evidence for meal type that neither keywords nor the LLM reliably isolate. "Steak and wine for dinner tonight" and "steak and wine" should produce different scores — the temporal signal captures the distinction the other two signals would miss or blend together.
+
+**What it misses:** Near-uniform output when no temporal cues match. In those cases the signal contributes near-zero information, so its weight is redistributed to the other two signals rather than injecting noise into the combined distribution.
+
+### Why three signals, and how they interact
+
+The ensemble is designed so no single signal dominates unconditionally. Signal 1 is local and transparent but vocabulary-limited. Signal 2 understands context but is overconfident. Signal 3 captures time cues that neither 1 nor 2 reliably handles. When all three agree, confidence is high. When they split — e.g., Signal 1 says breakfast, Signal 2 says snack, Signal 3 abstains — the combined distribution flattens and confidence drops, which is the correct behavior for genuinely ambiguous inputs.
+
+---
+
+## Ensemble Detection
+
+The three signals are combined using conditional soft voting. Weights shift based on two properties of each submission:
+
+| Condition | keyword weight | LLM weight | temporal weight |
+|---|---|---|---|
+| Temporal active (≥2 cue hits) | 0.20 | 0.55 | 0.25 |
+| Short text (<50 words), no temporal | 0.10 | 0.90 | 0.00 |
+| Normal text, no temporal | 0.25 | 0.75 | 0.00 |
+
+**Why conditional weights:** When temporal is inactive it outputs a near-uniform distribution (0.25 ± noise per class), which would inject random signal if given weight. Its weight is fully redistributed to the LLM. When temporal fires, the LLM's weight drops from 0.75/0.90 to 0.55 — temporal provides a meaningful third vote and the LLM no longer dominates alone. The short-text rule pushes weight to the LLM because keyword statistics are unreliable when there are too few words to measure variance.
+
+**Combination:**
+
+```
+combined[class] = kw_w × keyword_dist[class]
+                + llm_w × llm_dist[class]
+                + temp_w × temporal_dist[class]
+predicted_label = argmax(combined)
+confidence      = combined[predicted_label]
+```
+
+**Effect on confidence:** Temporal activation slightly lowers confidence relative to the 2-signal path. This is intentional — the temporal signal introduces a third vote that rarely matches the other two perfectly, flattening the combined distribution. "I grabbed this first thing in the morning — a bowl of yogurt and some granola" scores 0.62 (moderate_confidence) with temporal active, versus ~0.84 (high_confidence) without. The lower score is more honest: yogurt and granola can be either a breakfast or a snack, and the morning cue shifts the distribution but doesn't resolve the ambiguity.
+
+The `/submit` response exposes all three signal distributions plus whether temporal was active:
+
+```json
+"signals": {
+  "keyword":        { "breakfast": 0.27, "lunch": 0.24, "dinner": 0.24, "snack": 0.24 },
+  "llm_classifier": { "breakfast": 0.90, "lunch": 0.05, "dinner": 0.00, "snack": 0.05 },
+  "temporal":       { "breakfast": 0.29, "lunch": 0.24, "dinner": 0.24, "snack": 0.24, "active": true }
+}
+```
 
 ---
 
@@ -67,27 +117,17 @@ Neither signal is reliable alone. Signal 1 is precise about vocabulary but blind
 
 ### Combination formula
 
-```
-combined[class] = 0.35 × keyword_dist[class] + 0.65 × llm_dist[class]
-predicted_label = argmax(combined)
-confidence      = combined[predicted_label]
-```
+See Ensemble Detection above for the full conditional weighting logic.
 
-Signal 2 (LLM) receives 65% weight because it captures occasion-based context that keyword matching structurally cannot. Signal 1 (keyword) receives 35% — enough to pull down a high-confidence LLM result when the vocabulary is ambiguous.
-
-**Short text adjustment:** When the submission is under 50 words, keyword statistics are unreliable (too few sentences to measure variance meaningfully), so weights shift to 0.10 keyword / 0.90 LLM.
+**Short text rule:** Under 50 words, keyword statistics are unreliable, so weights shift to 0.10 keyword / 0.90 LLM (or 0.20 / 0.55 / 0.25 if temporal fires).
 
 ### Threshold mapping
 
 | Confidence | Variant | Meaning |
 |---|---|---|
-| ≥ 0.70 | `high_confidence` | Both signals strongly agree |
+| ≥ 0.70 | `high_confidence` | Signals strongly agree |
 | 0.45 – 0.69 | `moderate_confidence` | Signals lean one way but runner-up is plausible |
 | < 0.45 | `low_confidence` | Signals disagree or input is too vague to classify |
-
-### Why this scoring produces meaningful variation
-
-A 0.84 and a 0.56 score are not accidents of rounding — they reflect a real difference in signal agreement. High confidence requires the LLM to assign ≥ ~0.77 to a class (since keyword distributions rarely exceed 0.33 on short texts, and the LLM carries 0.65 weight). Moderate confidence means the LLM was uncertain (0.60–0.70 range) or the signals pointed in different directions.
 
 ### Example submissions with different confidence scores
 
@@ -104,7 +144,7 @@ A 0.84 and a 0.56 score are not accidents of rounding — they reflect a real di
 }
 ```
 
-Both signals agree strongly. Keyword hits: eggs, bacon, syrup, orange juice. LLM assigns 90% breakfast. Runner-up (lunch) at 6.8% — not a meaningful alternative.
+Both signals agree strongly. Keyword hits: eggs, bacon, syrup, orange juice. LLM assigns 90% breakfast. No temporal cues — weights 0.10/0.90. Runner-up (lunch) at 6.8% not meaningful.
 
 **Lower confidence — "a cup of Greek yogurt with granola and honey"**
 
@@ -159,7 +199,7 @@ The action text differs between `low_confidence` and the other two — it explic
 
 **Limit: 10 requests per minute, 100 requests per day — per IP address**
 
-Applied to `POST /submit` only. `GET /log` and `POST /appeal` are not rate-limited.
+Applied to `POST /submit` only. `GET /log`, `POST /appeal`, and analytics/certificate endpoints are not rate-limited.
 
 **Reasoning:**
 
@@ -193,7 +233,7 @@ Requests 11–12 receive 429 Too Many Requests.
 
 ## Audit Log
 
-Every submission writes a structured JSON record to `audit_log.jsonl` (newline-delimited JSON). Appeals append to the record in place — the original signal scores are never modified.
+Every submission writes a structured JSON record to `audit_log.jsonl` (newline-delimited JSON). Appeals and certificate decisions append to the record in place — the original signal scores are never modified.
 
 Sample entry (formatted):
 
@@ -210,6 +250,9 @@ Sample entry (formatted):
   "llm_score": 0.9,
   "llm_dist": { "breakfast": 0.9, "lunch": 0.05, "dinner": 0.0, "snack": 0.05 },
   "llm_reasoning": "The combination of pancakes, eggs, bacon, and orange juice is a typical morning meal.",
+  "temporal_score": 0.25,
+  "temporal_dist": { "breakfast": 0.25, "lunch": 0.25, "dinner": 0.25, "snack": 0.25 },
+  "temporal_active": false,
   "label_variant": "high_confidence",
   "runner_up": { "label": "lunch", "confidence": 0.068 },
   "short_text": true,
@@ -234,17 +277,101 @@ Retrieve the log: `GET /log` returns `{"entries": [...]}` with the 20 most recen
 
 ---
 
+## Analytics Dashboard
+
+`GET /analytics` computes detection statistics on-demand from the full audit log. No separate storage — every call reads the current log state.
+
+**Example response:**
+
+```json
+{
+  "detection_patterns": {
+    "breakfast": 8,
+    "lunch": 0,
+    "dinner": 2,
+    "snack": 13,
+    "total": 23
+  },
+  "appeal_rate": {
+    "total_submissions": 23,
+    "under_review": 1,
+    "decided": 22,
+    "appeal_rate_pct": 4.3
+  },
+  "signal_agreement": {
+    "agree": 10,
+    "disagree": 13,
+    "agreement_rate_pct": 43.5,
+    "by_variant": {
+      "high_confidence":    { "agree": 6,  "disagree": 11 },
+      "moderate_confidence": { "agree": 4, "disagree": 2  },
+      "low_confidence":     { "agree": 0,  "disagree": 0  }
+    }
+  },
+  "computed_from": 23
+}
+```
+
+**Three metrics:**
+
+- **Detection patterns** — count of submissions by attributed meal type. Shows which categories the system classifies most and least often. Useful for spotting keyword-list imbalances (a list heavily skewed to one class will inflate that class's count even on ambiguous inputs).
+
+- **Appeal rate** — what fraction of classified submissions were contested. Low appeal rate can mean either the classifications are correct or creators aren't bothering to appeal. High appeal rate in a specific meal type (visible if you filter detection_patterns against under_review entries) often signals a signal bias or keyword-list gap.
+
+- **Signal agreement rate** — whether the keyword analyzer and LLM classifier agreed on the top label, broken down by confidence variant. When high_confidence entries show low agreement, it means the LLM is dominating the combined score regardless of what Signal 1 says — a sign the keyword weight may be too low or the keyword lists too sparse for the submitted content.
+
+---
+
+## Provenance Certificate
+
+Creators can request a "Verified Human Authorship" credential for any submission. The certificate goes through a three-state lifecycle: `pending` → `granted` or `denied`.
+
+### Workflow
+
+1. **Creator requests verification** — `POST /verify/<content_id>` with `creator_id` (must match the original submitter) and `evidence` (minimum 10 characters). Returns a `certificate_id` and status `pending`. A creator can only hold one active certificate per submission.
+
+2. **Reviewer decides** — `POST /verify/<content_id>/decision` with `reviewer_id`, `decision` (`granted` or `denied`), and optional `notes`. On grant, the certificate's `display_badge` is set to `"Verified Human Authorship"` and `granted_at`/`granted_by` are recorded. On deny, those fields remain null.
+
+3. **Public lookup** — `GET /certificate/<content_id>` returns the full certificate object.
+
+### Certificate schema (stored in the audit log entry)
+
+```json
+{
+  "certificate_id": "fe8a80ad-b965-47cf-bde2-97c2bd2a505c",
+  "status":         "granted",
+  "requested_at":   "2026-06-28T18:54:50.807670+00:00",
+  "evidence":       "I personally wrote this description of my own breakfast this morning.",
+  "granted_at":     "2026-06-28T18:54:54.127455+00:00",
+  "granted_by":     "reviewer_01",
+  "reviewer_notes": "Evidence is consistent with genuine human authorship.",
+  "display_badge":  "Verified Human Authorship"
+}
+```
+
+### Design decisions
+
+Certificate state lives inside the existing audit log entry rather than a separate store. This keeps the audit record complete — a single log entry holds the submission text, signal scores, appeal history, and certificate status with no join required. The `display_badge` field is `null` until explicitly granted, so downstream consumers can gate on `certificate.display_badge != null` without knowing the internal state machine.
+
+Authorization is minimal by design: the system checks that `creator_id` matches the original submitter, but reviewer identity is not authenticated — any caller can POST to `/decision`. A production deployment would add session tokens or API keys at both endpoints.
+
+---
+
 ## Known Limitations
 
 ### Short descriptions with meal-agnostic vocabulary always produce overconfident results
 
-The LLM is the dominant signal (0.90 weight on short texts, 0.65 on longer). When a short input like "a bowl of rice" or "some food" is submitted, the LLM returns an overconfident distribution despite having little information to work from — in testing, "food" alone returned `snack: 1.0`. This is not a calibration problem in the scoring formula; it's the LLM assigning near-certain probabilities based on the most common usage context of a word, not genuine evidence about what meal is being described. The combined score then produces a `high_confidence` result that is almost certainly wrong.
+The LLM is the dominant signal (0.90 weight on short texts without temporal, 0.55 with temporal). When a short input like "a bowl of rice" or "some food" is submitted, the LLM returns an overconfident distribution despite having little information to work from — in testing, "food" alone returned `snack: 1.0`. This is not a calibration problem in the scoring formula; it's the LLM assigning near-certain probabilities based on the most common usage context of a word, not genuine evidence about what meal is being described. The combined score then produces a `high_confidence` result that is almost certainly wrong.
 
 This is tied directly to a property of Signal 2: it cannot express "I don't have enough information" — it always sums to 1.0. A real fix would require either a five-class output (adding an "unknown/ambiguous" class the LLM can assign probability to) or a minimum-word-count rejection before any LLM call is made.
 
 ### International foods not in the keyword lists
 
 Signal 1 returns a near-uniform distribution for foods like onigiri, shakshuka, congee, or injera — they match no keyword in any list. The keyword signal effectively abstains, leaving Signal 2 to carry the full weight. If the LLM is also uncertain (or biased toward Western meal associations), the result is either low_confidence or a culturally incorrect classification (e.g., rice classified as dinner when it's a common breakfast food in many East Asian cuisines). Expanding the keyword lists for common non-Western foods would partially address this, but the LLM bias is harder to fix without fine-tuning.
+
+### Temporal signal is sparse
+
+The temporal cue lists cover common English phrases for each meal period, but many natural expressions are absent — "post-gym," "before the game," "after dropping the kids off." A submission that relies entirely on unlisted temporal language will have an inactive temporal signal, even if the time context is clear to a human reader. Expanding the cue lists or using a secondary LLM pass specifically for temporal extraction would improve coverage.
 
 ---
 
@@ -274,6 +401,12 @@ I provided the planning.md sections on confidence scoring (the combination formu
 
 **What I revised:** The generated function returned `runner_up` as a string (just the label name) rather than the `{"label": str, "confidence": float}` dict that the spec required and that the label generator needed to fill in the runner-up percentage in the moderate_confidence body text. I changed the return type to match the spec. I also verified the threshold comparisons matched the spec exactly — the generated code used `confidence > 0.70` (strict greater-than) where the spec called for `confidence >= 0.70` (inclusive). One submission at exactly 0.70 would have been misclassified as moderate_confidence without that fix.
 
+### Instance 3: Generating the ensemble scorer and temporal signal
+
+I provided the planning.md Ensemble Detection and Temporal Signal sections and asked the AI tool to implement `temporal_analyzer(text)` in `signals.py` and extend `confidence_scorer` to accept a fourth `temporal_dist` argument with conditional weight logic.
+
+**What I revised:** The initial `TEMPORAL_ACTIVE_THRESHOLD` was set to 0.35 based on intuition. Testing showed it never fired — softmax of two cue hits in one class against four classes produces a maximum of approximately 0.289, which never met 0.35. I derived the math manually and lowered the threshold to 0.27, which activates correctly at ≥2 cue hits. The threshold value is now documented in `signals.py` with the reason for that specific number.
+
 ---
 
 ## Running Locally
@@ -298,6 +431,22 @@ curl -X POST http://localhost:5000/appeal \
   -H "Content-Type: application/json" \
   -d '{"content_id": "<id from submit response>", "creator_reasoning": "This is actually a dinner dish in my culture."}'
 
+# Request a provenance certificate
+curl -X POST http://localhost:5000/verify/<content_id> \
+  -H "Content-Type: application/json" \
+  -d '{"creator_id": "user1", "evidence": "I wrote this description myself based on my own meal."}'
+
+# Grant a certificate (reviewer action)
+curl -X POST http://localhost:5000/verify/<content_id>/decision \
+  -H "Content-Type: application/json" \
+  -d '{"reviewer_id": "reviewer_01", "decision": "granted", "notes": "Evidence checks out."}'
+
+# Retrieve a certificate
+curl http://localhost:5000/certificate/<content_id>
+
+# View detection analytics
+curl http://localhost:5000/analytics
+
 # View audit log
 curl http://localhost:5000/log
 ```
@@ -308,4 +457,8 @@ curl http://localhost:5000/log
 |---|---|---|
 | `POST` | `/submit` | Submit text for meal classification. Rate limited: 10/min, 100/day. |
 | `POST` | `/appeal` | Contest a classification. Body: `content_id`, `creator_reasoning`. |
+| `GET` | `/analytics` | Detection patterns, appeal rate, and signal agreement stats. |
+| `POST` | `/verify/<content_id>` | Request a "Verified Human Authorship" certificate. Body: `creator_id`, `evidence`. |
+| `POST` | `/verify/<content_id>/decision` | Grant or deny a pending certificate. Body: `reviewer_id`, `decision`, `notes`. |
+| `GET` | `/certificate/<content_id>` | Retrieve certificate state for a submission. |
 | `GET` | `/log` | Return 20 most recent audit log entries. |

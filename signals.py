@@ -129,13 +129,64 @@ def llm_classifier(text: str) -> dict:
     }
 
 
+# ── Signal 3: Temporal Language Detector ─────────────────────────────────────
+
+TEMPORAL_CUES = {
+    "breakfast": [
+        "morning", "first thing", "wake up", "woke up", "breakfast time",
+        "before work", "early", "sunrise", "just woke", "start of the day",
+    ],
+    "lunch": [
+        "noon", "midday", "lunch break", "lunchtime", "work lunch",
+        "at noon", "middle of the day", "afternoon",
+    ],
+    "dinner": [
+        "evening", "tonight", "dinner time", "after work", "sundown",
+        "end of day", "family dinner", "supper", "last night", "nighttime",
+    ],
+    "snack": [
+        "between meals", "afternoon snack", "midnight", "late night",
+        "quick bite", "grab a snack", "before bed", "snack time", "late-night",
+    ],
+}
+
+TEMPORAL_ACTIVE_THRESHOLD = 0.27  # activates when ≥2 temporal cues hit one class
+
+def temporal_analyzer(text: str) -> dict:
+    """
+    Returns softmax probability distribution over {breakfast, lunch, dinner, snack}
+    based on time-of-day language. Returns near-uniform (0.25 each) when no cues match.
+    """
+    text_lower = text.lower()
+    raw = {}
+    for meal, cues in TEMPORAL_CUES.items():
+        hits = sum(1 for cue in cues if cue in text_lower)
+        raw[meal] = hits / len(cues)
+
+    max_val = max(raw.values())
+    exp_scores = {m: math.exp(s - max_val) for m, s in raw.items()}
+    total = sum(exp_scores.values())
+    return {m: round(v / total, 4) for m, v in exp_scores.items()}
+
+
 # ── Confidence Scorer ─────────────────────────────────────────────────────────
 
-def confidence_scorer(keyword_dist: dict, llm_dist: dict, word_count: int) -> dict:
+def confidence_scorer(
+    keyword_dist: dict,
+    llm_dist: dict,
+    temporal_dist: dict,
+    word_count: int,
+) -> dict:
     """
-    Combines Signal 1 and Signal 2 per planning.md spec:
-      combined[class] = 0.35*keyword + 0.65*llm  (normal)
-      combined[class] = 0.10*keyword + 0.90*llm  (short text, word_count < 50)
+    Combines all three signals using conditional soft voting per planning.md spec.
+
+    Weights (planning.md ensemble section):
+      temporal active  → kw=0.20, llm=0.55, temp=0.25
+      short text only  → kw=0.10, llm=0.90, temp=0.00
+      normal, no temp  → kw=0.25, llm=0.75, temp=0.00
+
+    temporal_active = max(temporal_dist) >= TEMPORAL_ACTIVE_THRESHOLD (0.35).
+    When temporal abstains (near-uniform), its weight redistributes to Signal 2.
 
     Returns:
       predicted_label  — argmax of combined distribution
@@ -143,22 +194,34 @@ def confidence_scorer(keyword_dist: dict, llm_dist: dict, word_count: int) -> di
       label_variant    — "high_confidence" | "moderate_confidence" | "low_confidence"
       runner_up        — {"label": str, "confidence": float}
       combined_dist    — full four-class distribution
-      short_text       — bool flag, True when keyword weight was reduced
+      short_text       — bool
+      temporal_active  — bool
     """
-    short_text = word_count < 50
-    kw_w, llm_w = (0.10, 0.90) if short_text else (0.35, 0.65)
+    short_text      = word_count < 50
+    temporal_active = max(temporal_dist.values()) >= TEMPORAL_ACTIVE_THRESHOLD
+
+    if temporal_active:
+        kw_w, llm_w, temp_w = 0.20, 0.55, 0.25
+    elif short_text:
+        kw_w, llm_w, temp_w = 0.10, 0.90, 0.00
+    else:
+        kw_w, llm_w, temp_w = 0.25, 0.75, 0.00
 
     combined = {
-        label: round(kw_w * keyword_dist[label] + llm_w * llm_dist[label], 4)
+        label: round(
+            kw_w   * keyword_dist[label] +
+            llm_w  * llm_dist[label] +
+            temp_w * temporal_dist[label],
+            4,
+        )
         for label in VALID_LABELS
     }
 
-    sorted_labels = sorted(combined, key=combined.__getitem__, reverse=True)
+    sorted_labels   = sorted(combined, key=combined.__getitem__, reverse=True)
     predicted_label = sorted_labels[0]
     confidence      = combined[predicted_label]
     runner_up       = {"label": sorted_labels[1], "confidence": combined[sorted_labels[1]]}
 
-    # Thresholds from planning.md
     if confidence >= 0.70:
         label_variant = "high_confidence"
     elif confidence >= 0.45:
@@ -173,6 +236,7 @@ def confidence_scorer(keyword_dist: dict, llm_dist: dict, word_count: int) -> di
         "runner_up":       runner_up,
         "combined_dist":   combined,
         "short_text":      short_text,
+        "temporal_active": temporal_active,
     }
 
 
@@ -180,26 +244,28 @@ def confidence_scorer(keyword_dist: dict, llm_dist: dict, word_count: int) -> di
 
 if __name__ == "__main__":
     tests = [
-        ("BREAKFAST", "scrambled eggs, crispy bacon, buttered toast, and fresh orange juice"),
-        ("DINNER",    "grilled salmon with risotto, braised lamb, and a glass of wine"),
-        ("SNACK",     "a handful of pretzels and some trail mix"),
-        ("AMBIGUOUS", "a bowl of rice"),
-        ("BRUNCH",    "eggs benedict with hollandaise sauce and a mimosa"),
+        ("BREAKFAST",      "scrambled eggs, crispy bacon, buttered toast, and fresh orange juice"),
+        ("DINNER",         "grilled salmon with risotto, braised lamb, and a glass of wine"),
+        ("SNACK",          "a handful of pretzels and some trail mix"),
+        ("AMBIGUOUS",      "a bowl of rice"),
+        ("TEMPORAL-BREAK", "I grabbed this first thing in the morning — a bowl of yogurt and some granola"),
+        ("TEMPORAL-DIN",   "our family dinner tonight was braised short ribs with roasted potatoes"),
     ]
 
-    print(f"\n{'CASE':<12} {'kw':>10} {'llm':>10} {'combined':>10} {'conf':>6}  {'variant':<20}  REASONING")
-    print("-" * 110)
+    print(f"\n{'CASE':<16} {'kw':>10} {'llm':>10} {'temp':>10} {'combined':>9} {'conf':>6}  {'variant':<20}  T?")
+    print("-" * 115)
     for case, text in tests:
-        kw  = keyword_analyzer(text)
-        llm = llm_classifier(text)
-        sc  = confidence_scorer(kw, llm, len(text.split()))
+        kw   = keyword_analyzer(text)
+        llm  = llm_classifier(text)
+        temp = temporal_analyzer(text)
+        sc   = confidence_scorer(kw, llm, temp, len(text.split()))
 
-        kw_top  = max(kw,  key=kw.get)
-        llm_top = max({k: llm[k] for k in VALID_LABELS}, key=lambda k: llm[k])
+        kw_top   = max(kw,   key=kw.get)
+        llm_top  = max({k: llm[k]  for k in VALID_LABELS}, key=lambda k: llm[k])
+        temp_top = max({k: temp[k] for k in VALID_LABELS}, key=lambda k: temp[k])
 
         print(
-            f"{case:<12} {kw_top:>10} {llm_top:>10} {sc['predicted_label']:>10}"
-            f" {sc['confidence']:>6.4f}  {sc['label_variant']:<20}  {llm['reasoning']}"
+            f"{case:<16} {kw_top:>10} {llm_top:>10} {temp_top:>10}"
+            f" {sc['predicted_label']:>9} {sc['confidence']:>6.4f}"
+            f"  {sc['label_variant']:<20}  {'Y' if sc['temporal_active'] else 'N'}"
         )
-        if sc["short_text"]:
-            print(f"             ^ short text flag: keyword weight reduced to 0.10")

@@ -508,3 +508,319 @@ This section specifies exactly what to give an AI code generation tool at each m
 - Submit an appeal for the low-confidence result → call `GET /log`, confirm the record's status changed to `under_review` and the appeals array contains the new entry.
 - Submit an appeal for a non-existent content_id → confirm a 404 is returned.
 - Submit an appeal with a missing `reasoning` field → confirm a 400 is returned.
+
+---
+
+## Analytics Dashboard
+
+### What it shows
+
+A single `GET /analytics` endpoint that reads `audit_log.jsonl` and returns three computed metrics:
+
+**1. Detection patterns** — attribution breakdown across all logged submissions.
+
+```json
+"detection_patterns": {
+  "breakfast": 5,
+  "lunch": 2,
+  "dinner": 4,
+  "snack": 3,
+  "total": 14
+}
+```
+
+Shows which meal types the system most frequently classifies. Useful for spotting distribution skew (e.g., if 80% of submissions land on breakfast, either users are submitting mostly breakfast content or the classifier is biased toward that label).
+
+**2. Appeal rate** — what fraction of decisions have been contested, and the breakdown of appealed vs. decided records.
+
+```json
+"appeal_rate": {
+  "total_submissions": 14,
+  "under_review": 2,
+  "decided": 12,
+  "appeal_rate_pct": 14.3
+}
+```
+
+A high appeal rate signals that users disagree with classifications frequently — useful as an early warning that signal calibration needs attention or that a particular content type is being misclassified systematically.
+
+**3. Signal agreement rate** — how often Signal 1 (keyword) and Signal 2 (LLM) independently pick the same top class, broken down by label variant.
+
+```json
+"signal_agreement": {
+  "agree": 10,
+  "disagree": 4,
+  "agreement_rate_pct": 71.4,
+  "by_variant": {
+    "high_confidence": { "agree": 9, "disagree": 1 },
+    "moderate_confidence": { "agree": 1, "disagree": 3 },
+    "low_confidence": { "agree": 0, "disagree": 0 }
+  }
+}
+```
+
+This is the additional metric. Signal disagreement is the primary driver of moderate_confidence results. If high_confidence results show frequent disagreement, it means the LLM is overriding a contradictory keyword signal with extreme probability — the overconfidence failure mode described in the Known Limitations section. Tracking this separately from confidence score makes that failure mode visible without having to inspect individual records.
+
+### Endpoint contract
+
+```
+GET /analytics
+  Returns: {
+    "detection_patterns": {
+      "breakfast": int, "lunch": int, "dinner": int, "snack": int, "total": int
+    },
+    "appeal_rate": {
+      "total_submissions": int,
+      "under_review": int,
+      "decided": int,
+      "appeal_rate_pct": float
+    },
+    "signal_agreement": {
+      "agree": int,
+      "disagree": int,
+      "agreement_rate_pct": float,
+      "by_variant": {
+        "high_confidence":    { "agree": int, "disagree": int },
+        "moderate_confidence": { "agree": int, "disagree": int },
+        "low_confidence":     { "agree": int, "disagree": int }
+      }
+    },
+    "computed_from": int   // number of log entries read
+  }
+```
+
+### Implementation notes
+
+All three metrics are computed on-demand from `audit_log.jsonl` — no separate aggregation store needed at this scale. Signal agreement is determined by comparing `argmax(keyword_dist)` vs `argmax(llm_dist)` for each record. Both dists are already stored in the log, so no re-running of signals is needed.
+
+`GET /analytics` is not rate-limited (read-only, no API calls).
+
+---
+
+## Provenance Certificate
+
+### What it is
+
+A "Verified Human Authorship" credential stored in the audit log entry for a specific submission. A creator earns it by submitting supporting evidence and receiving a reviewer's explicit grant. It is not awarded automatically — it requires a human in the loop.
+
+The certificate exists independently of the appeal workflow. A creator can request verification without filing an appeal (e.g., their submission was classified correctly as breakfast, but they want the verified-human badge displayed anyway). Conversely, an appeal can be resolved without issuing a certificate.
+
+### How a creator earns it
+
+**Step 1 — Request:** Creator submits `POST /verify/<content_id>` with their `creator_id` and `evidence` (a written description of their authorship: draft notes, timestamp references, personal context the system couldn't see). The record status updates to `"verification_pending"` and a `certificate` object is added to the log entry with `status: "pending"`.
+
+**Step 2 — Review:** A human reviewer reads the evidence alongside the original signal scores and reasoning from the audit log. They have full context: what both signals saw, what confidence the system assigned, and what the creator says in their own words.
+
+**Step 3 — Grant or deny:** Reviewer calls `POST /verify/<content_id>/decision` with their `reviewer_id`, a decision (`granted` or `denied`), and optional `notes`. On grant, `certificate.status` updates to `"granted"` and `certificate.display_badge` is populated. On denial, status becomes `"denied"` and the content's original classification label remains unchanged.
+
+### Certificate data structure
+
+Added to the log entry for the relevant `content_id`:
+
+```json
+"certificate": {
+  "certificate_id": "<uuid>",
+  "status": "pending" | "granted" | "denied",
+  "requested_at": "<ISO 8601>",
+  "evidence": "I wrote this over three sessions. The oatmeal is from my own kitchen — I add cardamom, which I didn't mention.",
+  "granted_at": "<ISO 8601 | null>",
+  "granted_by": "<reviewer_id | null>",
+  "reviewer_notes": "<string | null>",
+  "display_badge": "Verified Human Authorship | null"
+}
+```
+
+`display_badge` is `null` until the reviewer grants the certificate. Once granted, it holds the exact string shown on the content.
+
+### How it's displayed
+
+When `certificate.status == "granted"`, the content entry carries the badge text. Any caller querying `GET /log` or the new `GET /certificate/<content_id>` endpoint sees the full certificate object. The display layer renders the badge using `display_badge`:
+
+```
+┌─────────────────────────────────────────────────────┐
+│  Likely Breakfast  (65% confidence)                  │
+│                                                      │
+│  ✓ Verified Human Authorship                        │
+│  Reviewed and confirmed by a human moderator.        │
+└─────────────────────────────────────────────────────┘
+```
+
+The badge appears alongside the transparency label — not replacing it. The original classification and confidence score are still shown so readers understand what the system found; the certificate adds a separate human-verified layer on top.
+
+If `status == "pending"`, the display shows: `"Verification in progress — a reviewer is examining this submission."`
+
+If `status == "denied"`, no badge is displayed. The original transparency label stands.
+
+### Endpoint contracts
+
+```
+POST /verify/<content_id>
+  Body:    { "creator_id": "...", "evidence": "..." }
+  Returns: {
+    "certificate_id": "<uuid>",
+    "content_id":     "<uuid>",
+    "status":         "pending",
+    "message":        "Your verification request has been received. A reviewer will examine your evidence."
+  }
+
+POST /verify/<content_id>/decision
+  Body:    { "reviewer_id": "...", "decision": "granted"|"denied", "notes": "..." }
+  Returns: {
+    "certificate_id": "<uuid>",
+    "content_id":     "<uuid>",
+    "status":         "granted" | "denied",
+    "display_badge":  "Verified Human Authorship" | null
+  }
+
+GET /certificate/<content_id>
+  Returns: full certificate object from the log entry,
+           or 404 if no certificate has been requested for this content_id
+```
+
+### Design constraints
+
+- A content_id can only have one active certificate at a time. A second `POST /verify/<content_id>` on a content_id that already has `status: "pending"` or `"granted"` returns 409 Conflict.
+- Only the original `creator_id` can request verification for a given `content_id` — matched against the log entry. Requests from other creator_ids return 403.
+- Neither `POST /verify` endpoint is rate-limited at the individual level, but both require a valid `content_id` that exists in the log.
+- The verification workflow does not modify the original classification, confidence score, or signal scores. Those fields are immutable after the initial `POST /submit`. The certificate is additive — it annotates, it doesn't overwrite.
+
+---
+
+## Ensemble Detection
+
+Extending the pipeline from 2 signals to 3 by adding a **Temporal Language Detector** (Signal 3). Each signal captures a different dimension of the text, and the three are combined using soft voting with conditional weight redistribution when a signal abstains.
+
+### Signal 3: Temporal Language Detector
+
+**What it measures:** Explicit and implicit time-of-day language in the text — words and phrases that reference when the eating is happening rather than what is being eaten.
+
+**Temporal cue lists (fixed, local, no API call):**
+
+| Class | Cue phrases |
+|---|---|
+| breakfast | morning, first thing, wake up, breakfast time, before work, early, sunrise, just woke |
+| lunch | noon, midday, lunch break, lunchtime, afternoon, midday, work lunch |
+| dinner | evening, tonight, dinner time, after work, sundown, end of day, family dinner, supper |
+| snack | between meals, afternoon snack, midnight, late night, quick bite, grab a snack, before bed |
+
+**Output:** Same format as Signal 1 — softmax probability distribution over four classes, summing to 1.0. When no temporal cues match any list, all four raw scores are 0 and softmax returns `{0.25, 0.25, 0.25, 0.25}` (the abstention case).
+
+**Why this signal:** Keyword (Signal 1) measures what foods are present. LLM (Signal 2) measures overall occasion context. Temporal language is a third independent dimension: when eating is happening. "A grilled steak" tells you the food; "after a long day at work" tells you the time. A submission can carry explicit temporal cues that neither keywords nor the LLM weigh strongly.
+
+**Blind spots:** Most food descriptions don't include explicit time references — the abstention rate for this signal is expected to be high (>70% of submissions). Metaphorical time language ("morning person," "night owl") fires incorrectly. Short submissions have fewer words, so temporal cues are less likely to appear. This signal is most useful when present; when absent, its weight should drop to near zero (see weighting below).
+
+---
+
+### Weighting Approach: Soft Voting with Conditional Redistribution
+
+Each signal produces a probability distribution. The combined distribution is a weighted sum:
+
+```
+combined[class] = w1 * keyword_dist[class]
+               + w2 * llm_dist[class]
+               + w3 * temporal_dist[class]
+```
+
+**Base weights:**
+
+| Signal | Base weight | Rationale |
+|---|---|---|
+| Signal 1 (keyword) | 0.20 | Local, fast, interpretable — but near-uniform on short texts |
+| Signal 2 (LLM) | 0.55 | Strongest single signal; captures context keywords miss |
+| Signal 3 (temporal) | 0.25 | High value when present; meaningless when absent |
+
+**Conditional redistribution when Signal 3 abstains:**
+
+Signal 3's distribution is near-uniform when no temporal cues fire. A near-uniform distribution at 0.25 weight pulls every class toward 0.25 — reducing the effective signal from the other two. This is undesirable: an abstaining signal should not penalize a confident agreement between Signals 1 and 2.
+
+Abstention detection: if `max(temporal_dist) < 0.35` (uniform threshold), Signal 3 is treated as abstaining. Its weight redistributes to Signal 2:
+
+```
+if max(temporal_dist) < 0.35:   # abstaining
+    w1, w2, w3 = 0.25, 0.75, 0.00
+else:                            # active
+    w1, w2, w3 = 0.20, 0.55, 0.25
+```
+
+**Why redistribute to Signal 2 rather than Signal 1:** Signal 2 (LLM) already captures much of what Signal 3 would contribute — it reads time-of-day context holistically. Giving the abstained weight to Signal 1 (keyword) would amplify a signal that is also often near-uniform on short texts.
+
+---
+
+### Combined scoring with 3 signals
+
+The `confidence_scorer` function extends to accept three distributions:
+
+```python
+def confidence_scorer(keyword_dist, llm_dist, temporal_dist, word_count):
+    short_text = word_count < 50
+    temporal_active = max(temporal_dist.values()) >= 0.35
+
+    if temporal_active:
+        kw_w, llm_w, temp_w = 0.20, 0.55, 0.25
+    elif short_text:
+        kw_w, llm_w, temp_w = 0.10, 0.90, 0.00
+    else:
+        kw_w, llm_w, temp_w = 0.25, 0.75, 0.00
+
+    combined = {
+        label: round(
+            kw_w * keyword_dist[label] +
+            llm_w * llm_dist[label] +
+            temp_w * temporal_dist[label], 4
+        )
+        for label in VALID_LABELS
+    }
+    # ... rest unchanged (argmax, threshold mapping, runner_up)
+```
+
+**Short text + temporal active:** rare but valid (e.g., "morning coffee"). Both short_text and temporal_active can be true; temporal_active takes precedence since it has genuine information.
+
+---
+
+### What changes in the audit log
+
+Three new fields per entry:
+
+```json
+"temporal_score": 0.71,
+"temporal_dist": { "breakfast": 0.71, "lunch": 0.12, "dinner": 0.09, "snack": 0.08 },
+"temporal_active": true
+```
+
+`temporal_active: false` means Signal 3 abstained — reviewer can see which mode the scorer used.
+
+---
+
+### Example: temporal signal changes the outcome
+
+**Input:** "I grabbed this after my morning run — a bowl of yogurt and some granola"
+
+Without temporal signal (2-signal):
+- Signal 1: breakfast 0.27 (granola hit), near-uniform otherwise
+- Signal 2: LLM 0.65 snack (small, quick), 0.25 breakfast
+- Combined (0.35/0.65): snack 0.52 → `moderate_confidence snack`
+
+With temporal signal (3-signal):
+- Signal 3: "morning" fires → breakfast 0.75
+- Combined (0.20/0.55/0.25): breakfast = 0.20×0.27 + 0.55×0.25 + 0.25×0.75 = 0.054 + 0.138 + 0.188 = 0.38 → wait, LLM said snack 0.65
+- breakfast combined = 0.20×0.27 + 0.55×0.25 + 0.25×0.75 = 0.054 + 0.138 + 0.188 = 0.38
+- snack combined = 0.20×0.24 + 0.55×0.65 + 0.25×0.08 = 0.048 + 0.358 + 0.020 = 0.426
+- LLM still wins for snack but breakfast closes the gap. Combined confidence drops from snack 0.52 to snack 0.43 — pushing into `low_confidence`, which is the honest result: "morning yogurt after a run" is genuinely ambiguous between a post-workout snack and a breakfast.
+
+The temporal signal did its job: it didn't override the LLM, but it forced the system to express its uncertainty rather than committing to snack with moderate confidence.
+
+---
+
+### Updated API surface
+
+`POST /submit` response gains one new field:
+
+```json
+"signals": {
+  "keyword":        { ... },
+  "llm_classifier": { ... },
+  "temporal":       { "breakfast": 0.71, ..., "active": true }
+}
+```
+
+No new endpoints required — temporal signal is internal to the pipeline.
